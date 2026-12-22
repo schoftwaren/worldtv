@@ -354,10 +354,15 @@ ApplicationWindow {
 
     function demoPlay(channelId) {
         // WORLDTV_AUTOPLAY / demo drivers fire at 1.5s — the deferred
-        // catalog parse may not have landed yet; park via playChannel.
+        // catalog parse may not have landed yet (loadAsync). If the id
+        // isn't resolvable yet, PARK it: onStoreLoadedChanged replays
+        // pendingChannel once the store reports loaded.
         const row = Store.channelById(channelId)
-        if (row && row.id)
+        if (row && row.id) {
             playChannel(row)
+        } else {
+            pendingChannel = { id: channelId }
+        }
     }
     function demoBack() {
         stopPlayback()
