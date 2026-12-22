@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QPointer>
 #include <QObject>
 
 struct _SDL_GameController;
@@ -38,6 +39,12 @@ public:
     bool connected() const { return m_controller != nullptr; }
     QString name() const { return m_name; }
 
+    // Register the QML root (ApplicationWindow) so emitKey() can call
+    // padInput(key) directly — the pad never travels the focus chain.
+    // main.cpp calls this right after engine.load(). QPointer-guarded:
+    // the engine may destroy the root before the app tears down.
+    void setQmlRoot(QObject *root) { m_qmlRoot = root; }
+
     // Runs the SDL event pump; called from a timer in main.cpp. Emits
     // keyEvent(Qt::Key, pressed) per translated button/stick edge.
     void pump();
@@ -61,4 +68,5 @@ private:
     SDL_GameController *m_controller = nullptr;
     QString m_name;
     bool m_sdlReady = false;
+    QPointer<QObject> m_qmlRoot; // Main.qml root; padInput() dispatcher
 };

@@ -55,6 +55,7 @@ private slots:
     void keyboardEnterAppliesCountryFilter();
     void mouseClickAppliesCountryFilter();
     void settingsOverlayMouseRebind();
+    void routerPadFlow();   // 2026-12-22: keyRoot router = the pad's path
     void cleanupTestCase();
 
 private:
@@ -87,6 +88,9 @@ void NavTest::initTestCase()
     QVERIFY2(!engine->rootObjects().isEmpty(), "Main.qml failed to mount");
     win = qobject_cast<QQuickWindow *>(engine->rootObjects().first());
     QVERIFY2(win, "root object is not a window");
+    // Pad dispatch target — same wiring as main.cpp: routerPadFlow drives
+    // padInput() through Gamepad, exactly like real hardware does.
+    Gamepad::instance().setQmlRoot(engine->rootObjects().first());
     win->show();
     QTest::qWait(600); // layout + navModel build + delegate creation
     QVERIFY2(findSidebarList(win->contentItem()), "sidebar list not found");
@@ -240,6 +244,114 @@ void NavTest::settingsOverlayMouseRebind()
     // restore
     settings.setKey(QStringLiteral("play"), originalKey);
     QCOMPARE(settings.key(QStringLiteral("play")), originalKey);
+}
+
+// THE PAD FLOW, end to end (2026-12-22 "gamepad does not work" round).
+// The pad delivers real key events to whatever holds focus; since the
+// keyRoot router now owns browse input, this drives the WINDOW exactly
+// like a physical keypress (event starts at activeFocusItem, bubbles to
+// the router). Flow: arrows move the grid -> Left into sidebar -> Down
+// -> Return filters -> Return on a grid tile PLAYS -> Esc leaves the
+// player -> Y opens settings -> Esc closes. Every step asserts state.
+void NavTest::routerPadFlow()
+{
+    ChannelStore &store = ChannelStore::instance();
+    QVERIFY(win->setProperty("focusPane", QStringLiteral("grid")));
+
+    // grid currentIndex visible in the window property space
+    auto gridIndex = [&]() -> int {
+        return win->property("gridCurrentIndex").toInt();
+    };
+
+    const int before = int(store.channels()->count());
+    QQuickItem *nav = findSidebarList(win->contentItem());
+    QVERIFY(nav);
+
+    // Down/Up on the router must move the grid's current index
+    const int idx0 = nav->property("currentIndex").toInt(); // nav row, not grid
+    QVERIFY(win->setProperty("focusPane", QStringLiteral("grid")));
+    QQuickItem *grid = nullptr;
+    std::function<QQuickItem *(QQuickItem *)> findGrid =
+        [&](QQuickItem *p) -> QQuickItem * {
+        if (!p)
+            return nullptr;
+        if (QLatin1String(p->metaObject()->className())
+                .startsWith(QLatin1String("QQuickGridView")))
+            return p;
+        const QList<QQuickItem *> kids = p->childItems();
+        for (QQuickItem *k : kids)
+            if (QQuickItem *r = findGrid(k))
+                return r;
+        return nullptr;
+    };
+    grid = findGrid(win->contentItem());
+    QVERIFY2(grid, "grid view not found");
+    const int startIdx =
+        qvariant_cast<int>(grid->property("currentIndex"));
+
+    // The PAD transport (what gamepad.cpp now does): the C++ hop lands in
+    // the root's padInput(key) — never the focus chain. keyClick would
+    // hit whatever the previous test left focused (the search field
+    // swallows arrows). Drive the router through the same public seam
+    // gamepad.cpp uses (padInput via meta-object).
+    auto pad = [&](int key) {
+        const bool ok = QMetaObject::invokeMethod(
+            engine->rootObjects().first(), "padInput", Q_ARG(int, key));
+        if (!ok)
+            qWarning() << "[pad] invokeMethod FAILED for key" << key;
+        QTest::qWait(30);
+    };
+    pad(Qt::Key_Down);
+    QVERIFY2(grid->property("currentIndex").toInt() > startIdx,
+             "router Down (padInput) did not advance the grid");
+
+    pad(Qt::Key_Left);
+    QTest::qWait(50);
+    QCOMPARE(win->property("focusPane").toString(), QStringLiteral("nav"));
+
+    // sidebar: pin row 1 (Favorites) so Down lands on the FIRST COUNTRY
+    // (row 2) deterministically — in the full suite earlier tests leave
+    // the sidebar elsewhere; in isolation it starts at 0 (All channels),
+    // where one Down lands on Favorites and the country assertion below
+    // would legitimately fail.
+    nav->setProperty("currentIndex", 1);
+    pad(Qt::Key_Down);
+    const int navRow = nav->property("currentIndex").toInt();
+    QVERIFY(navRow == 2); // All=0, Favorites=1, first country=2
+    pad(Qt::Key_Return);
+    const QVariantList cs = store.countries();
+    QVERIFY(!cs.isEmpty());
+    const QString expect =
+        cs.at(navRow - 2).toMap().value(u"cc"_s).toString();
+    QCOMPARE(store.filterCountry(), expect);
+    QVERIFY(int(store.channels()->count()) < before);
+    QCOMPARE(win->property("focusPane").toString(),
+             QStringLiteral("grid")); // navActivate hands back to grid
+
+    // play: Return on the grid's current tile must open the player
+    pad(Qt::Key_Return);
+    QTest::qWait(120);
+    QCOMPARE(win->property("view").toString(), QStringLiteral("player"));
+    QVERIFY(!win->property("currentChannel").value<QVariantMap>().isEmpty());
+
+    // Esc leaves the player
+    pad(Qt::Key_Escape);
+    QTest::qWait(80);
+    QCOMPARE(win->property("view").toString(), QStringLiteral("browse"));
+
+    // Y opens settings, Esc closes it (pad path)
+    pad(Qt::Key_Y);
+    QTest::qWait(300);
+    QCOMPARE(win->property("settingsOpen").toBool(), true);
+    pad(Qt::Key_Escape);
+    QTest::qWait(200);
+    QCOMPARE(win->property("settingsOpen").toBool(), false);
+
+    store.setFilterCountry(QString());
+    store.setFilterCategory(QString());
+    store.setFilterFav(false);
+    store.setSearch(QString());
+    QCOMPARE(int(store.channels()->count()), before);
 }
 
 void NavTest::cleanupTestCase()

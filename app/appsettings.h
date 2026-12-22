@@ -32,8 +32,11 @@ public:
     // meta-object round-trip: the settings list came up empty).
     Q_INVOKABLE QVariantList actionNames() const;
 
-    int key(const QString &action) const;      // Qt::Key
-    QString keyLabel(const QString &action) const; // "F", "Space", "N" ...
+    Q_INVOKABLE int key(const QString &action) const;      // Qt::Key
+    // Q_INVOKABLE: the settings rows call this from QML (a plain const
+    // method is invisible to the meta-object -> TypeError, which took the
+    // whole overlay's JS scope down with it)
+    Q_INVOKABLE QString keyLabel(const QString &action) const; // "F", "Space", "N" ...
     Q_INVOKABLE void setKey(const QString &action, int qtKey);
     Q_INVOKABLE void resetKeys();
     Q_INVOKABLE QString label(int qtKey) const { return keyLabelOf(qtKey); }

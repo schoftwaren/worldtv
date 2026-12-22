@@ -44,8 +44,18 @@ ApplicationWindow {
 
     // ---------------- app state ----------------
     property string view: "browse"            // browse | player
+    property string focusPane: "grid"         // browse: which pane the pad drives
     property bool searchOpen: false
     property bool settingsOpen: false
+    onSettingsOpenChanged: {
+        // Deterministic focus: the overlay is a Loader, so closing it
+        // strands focus on whatever random item last held it (a search
+        // field eats arrows silently — the third focus-lottery variant
+        // the pad-flow test caught). keyRoot is the router: always the
+        // resting focus owner.
+        if (!settingsOpen && view === "browse")
+            keyRoot.forceActiveFocus()
+    }
     property var currentChannel: null
     property int streamIndex: 0
     property string playState: "idle"         // idle|connecting|playing|error
@@ -53,8 +63,20 @@ ApplicationWindow {
     property bool overlayVisible: true
     property bool mpvReady: false     // mpvqt renderer-backed (GL) ready
     property bool mpvArmed: false     // core usable (renderer or not)
+    property bool storeLoaded: Store.loaded  // catalog parsed (deferred load)
     property var pendingChannel: null
     property string debugState: ""
+
+    onStoreLoadedChanged: {
+        // Deferred catalog parse just landed: build nav, refresh header,
+        // and honor anything parked while the shell was mounting.
+        navModel.build()
+        if (root.pendingChannel) {
+            const row = root.pendingChannel
+            root.pendingChannel = null
+            root.playChannel(row)
+        }
+    }
 
     // Bound-key helpers: keyboard handlers compare against Settings.key()
     // so the settings overlay rebinds them at runtime. Returns true when
@@ -65,9 +87,154 @@ ApplicationWindow {
                (k === Qt.Key_Return && ev.key === Qt.Key_Enter) ||
                (k === Qt.Key_Enter && ev.key === Qt.Key_Return)
     }
+    // PAD ENTRY POINT (2026-12-22 round): gamepad.cpp calls this directly
+    // with a Qt key — the pad NEVER travels through the QML focus chain.
+    // The key-lottery lesson: after a click/settings/player round-trip,
+    // "whatever holds focus" can be a tile delegate, the search field
+    // (eats arrows silently), or nothing — each swallows a different key
+    // subset. Dispatching on the ROOT makes every pad key land in ONE
+    // router regardless of focus state. keyRoot's Keys handlers keep the
+    // identical branches for physical keyboards (two transports, one law).
+    // The `int` type annotation is REQUIRED: C++ invokeMethod("padInput",
+    // Q_ARG(int,...)) resolves the meta-object method by mangled name
+    // "padInput(int)" — an untyped JS parameter registers no such method
+    // (probe-verified: "No such method Main_QMLTYPE_8::padInput(int)").
+    function padInput(key: int) {
+        // NB: capturing() is a Q_INVOKABLE METHOD, not a property — the
+        // truthy-function guard `if (Settings.capturing)` swallowed EVERY
+        // pad key into capture mode (the final root cause of the whole
+        // "pad does not work" session; probe: capturing= function()).
+        if (Settings.capturing()) {
+            Settings.captureKey(key)
+            return
+        }
+        const ev = { key: key, accepted: false }
+        if (view === "player") {
+            if (key === Qt.Key_Escape || key === Qt.Key_Back ||
+                    isKey(ev, "back")) {
+                stopPlayback()
+            } else if (key === Qt.Key_S || key === Qt.Key_Y) {
+                gotoSettings()
+            } else if (isKey(ev, "pause")) {
+                mpv.setProp("pause", !mpv.getProperty("pause"))
+            } else if (isKey(ev, "mute")) {
+                mpv.setProp("mute", !mpv.getProperty("mute"))
+            } else if (isKey(ev, "reload")) {
+                streamIndex = 0
+                startStream()
+            } else if (isKey(ev, "nextFeed")) {
+                nextMirror()
+            } else if (key === Qt.Key_PageUp || key === Qt.Key_PageDown ||
+                       isKey(ev, "prevChannel") || isKey(ev, "nextChannel")) {
+                const up = key === Qt.Key_PageUp || isKey(ev, "prevChannel")
+                zapChannel(up ? -1 : 1)
+            }
+            overlayBump()
+            return
+        }
+        // settings overlay open: Esc/S/Y close it (matches its own handler)
+        if (settingsOpen) {
+            if (key === Qt.Key_Escape || key === Qt.Key_S ||
+                    key === Qt.Key_Y)
+                closeSettings()
+            return
+        }
+        if (searchField.activeFocus) {
+            // search is open: pad Back leaves it, everything else types
+            // nothing — arrows/Enter here navigate the RESULTS instead.
+            if (key === Qt.Key_Escape) {
+                searchField.text = ""
+                Store.search = ""
+                searchOpen = false
+                keyRoot.forceActiveFocus()
+            } else if (key === Qt.Key_Return || key === Qt.Key_Enter) {
+                gridLoader.item.forceActiveFocus()
+                focusPane = "grid"
+            } else if (key === Qt.Key_Up || key === Qt.Key_Down) {
+                gridMove(key === Qt.Key_Up ? "up" : "down")
+            }
+            return
+        }
+        // browse router (identical law to keyRoot's branch below)
+        if (isKey(ev, "play")) {
+            if (focusPane === "nav")
+                navActivate()
+            else
+                gridActivate()
+        } else if (key === Qt.Key_Escape) {
+            focusPane = "grid"
+        } else if (key === Qt.Key_Left) {
+            if (focusPane === "grid") {
+                const g = gridLoader.item
+                if (g && g.currentIndex % gridCols() === 0 &&
+                        Store.search === "")
+                    focusPane = "nav"
+                else
+                    gridMove("left")
+            }
+        } else if (key === Qt.Key_Right) {
+            if (focusPane === "nav")
+                navActivate()
+            else
+                gridMove("right")
+        } else if (key === Qt.Key_Up) {
+            if (focusPane === "nav")
+                navMove("up")
+            else
+                gridMove("up")
+        } else if (key === Qt.Key_Down) {
+            if (focusPane === "nav")
+                navMove("down")
+            else
+                gridMove("down")
+        } else if (key === Qt.Key_PageUp) {
+            if (focusPane === "nav")
+                navMove("pageUp")
+            else
+                gridMove("pageUp")
+        } else if (key === Qt.Key_PageDown) {
+            if (focusPane === "nav")
+                navMove("pageDown")
+            else
+                gridMove("pageDown")
+        } else if (key === Qt.Key_Home) {
+            gridMove("home")
+        } else if (key === Qt.Key_End) {
+            gridMove("end")
+        } else if (isKey(ev, "favorite")) {
+            gridFav()
+        } else if (key === Qt.Key_S || key === Qt.Key_Y) {
+            gotoSettings()
+        } else if (key === Qt.Key_Slash && !searchOpen) {
+            searchOpen = true
+            searchField.forceActiveFocus()
+        }
+    }
     function gotoSettings() {
         settingsOpen = true
-        settingsLoader.item.forceActiveFocus()
+        // The Loader instantiates the overlay ASYNCHRONOUSLY: on the first
+        // open, settingsLoader.item is still null this frame and an inline
+        // forceActiveFocus() silently no-op'd — focus stayed on the grid,
+        // so every key kept hitting the grid handler and the overlay
+        // looked dead (the "keyboard does not work" bug). Wait for the
+        // item, THEN focus it.
+        if (settingsLoader.item)
+            settingsLoader.item.forceActiveFocus()
+        else
+            settingsFocusTimer.restart()
+    }
+    Timer {
+        id: settingsFocusTimer
+        interval: 50
+        repeat: true
+        onTriggered: {
+            if (root.settingsOpen && root.settingsLoader.item) {
+                root.settingsLoader.item.forceActiveFocus()
+                stop()
+            } else if (!root.settingsOpen) {
+                stop()
+            }
+        }
     }
     function closeSettings() {
         settingsOpen = false
@@ -97,6 +264,12 @@ ApplicationWindow {
     function playChannel(row) {
         if (!row || !row.id)
             return
+        // Catalog still parsing (first ~100ms after launch): park the
+        // request; startStream() resolves it once the slice exists.
+        if (!root.storeLoaded) {
+            root.pendingChannel = row
+            return
+        }
         Recent.add(row.id)
         if (!root.mpvArmed) {
             root.pendingChannel = row
@@ -150,19 +323,19 @@ ApplicationWindow {
     }
 
     // PgUp/PgDn + mouse wheel: hop the filtered slice while playing.
+    // Both hops run in C++ over slice indexes — the old code called
+    // Store.channels.get(i) per row, building ~1600 QVariantMaps on
+    // every keypress on "All channels" (the zap stutter).
     function zapChannel(step) {
         const total = Store.channels.count
         if (total === 0)
             return
-        let cur = -1
-        for (let i = 0; i < total; i++) {
-            if (currentChannel &&
-                    Store.channels.get(i).id === currentChannel.id) {
-                cur = i
-                break
-            }
-        }
-        const nx = Store.channels.get((cur + step + total) % total)
+        const curRow = currentChannel
+            ? Store.sliceRowOfChannel(currentChannel.id) : -1
+        const nid = Store.nextZapId(curRow, step)
+        if (!nid)
+            return
+        const nx = Store.channelById(nid)
         if (nx && nx.id) {
             currentChannel = nx
             streamIndex = 0
@@ -180,6 +353,8 @@ ApplicationWindow {
     }
 
     function demoPlay(channelId) {
+        // WORLDTV_AUTOPLAY / demo drivers fire at 1.5s — the deferred
+        // catalog parse may not have landed yet; park via playChannel.
         const row = Store.channelById(channelId)
         if (row && row.id)
             playChannel(row)
@@ -190,6 +365,81 @@ ApplicationWindow {
 
     // ---------------- global key surface ----------------
     // keyRoot holds focus in the player and whenever no list has it.
+    // COUCH INPUT LAW (2026-12-22 round): the pad delivers REAL keys to
+    // the focused item, but QML focus is a lottery — click a tile, open
+    // settings, come back… and focus sits somewhere that ignores arrows.
+    // So keyRoot is ALSO the browse router: when focusPane is "grid" or
+    // "nav", it drives the GridView/ListView imperatively (moveCurrent,
+    // activate current). This makes the pad work no matter which item
+    // the last click left focused.
+    // Grid router helpers (pane "grid")
+    function gridCols() {
+        const g = gridLoader.item
+        if (!g || !(g.width > 0) || !(g.cellWidth > 0))
+            return 1 // offscreen/harness: width not laid out yet
+        return Math.max(1, Math.floor(g.width / g.cellWidth))
+    }
+    function gridMove(dir) {
+        const g = gridLoader.item
+        if (!g || Store.channels.count === 0)
+            return true
+        const n = Store.channels.count
+        const cols = gridCols()
+        let i = g.currentIndex
+        if (dir === "up") i -= cols
+        else if (dir === "down") i += cols
+        else if (dir === "left") i -= 1
+        else if (dir === "right") i += 1
+        else if (dir === "pageUp") i -= cols * 4
+        else if (dir === "pageDown") i += cols * 4
+        else if (dir === "home") i = 0
+        else if (dir === "end") i = n - 1
+        g.currentIndex = Math.max(0, Math.min(n - 1, i))
+        return true
+    }
+    function gridActivate() {
+        const g = gridLoader.item
+        if (!g)
+            return true
+        const row = Store.channels.get(g.currentIndex)
+        if (row && row.id)
+            playChannel(row)
+        return true
+    }
+    function gridFav() {
+        const g = gridLoader.item
+        if (!g)
+            return true
+        const row = Store.channels.get(g.currentIndex)
+        if (row && row.id)
+            Favs.toggle(row.id)
+        return true
+    }
+    // Sidebar router helpers (pane "nav")
+    function navMove(dir) {
+        const nl = navList
+        const n = nl.count
+        if (n === 0)
+            return true
+        let i = nl.currentIndex + (dir === "up" ? -1
+                                  : dir === "down" ? 1
+                                  : dir === "pageUp" ? -6
+                                  : dir === "pageDown" ? 6 : 0)
+        nl.currentIndex = Math.max(0, Math.min(n - 1, i))
+        return true
+    }
+    function navActivate() {
+        navList.applyNav()
+        focusPane = "grid"
+        return true
+    }
+    // True when ev is one of the arrows (incl. LB/RB as PgUp/PgDn)
+    function isArrow(ev) {
+        return ev.key === Qt.Key_Left || ev.key === Qt.Key_Right ||
+               ev.key === Qt.Key_Up || ev.key === Qt.Key_Down ||
+               ev.key === Qt.Key_PageUp || ev.key === Qt.Key_PageDown
+    }
+
     Item {
         id: keyRoot
         focus: true
@@ -197,8 +447,8 @@ ApplicationWindow {
 
         Keys.onPressed: (ev) => {
             // Key-capture mode (settings overlay): every key goes to the
-            // capture, nothing else fires.
-            if (Settings.capturing) {
+            // capture, nothing else fires. NB: capturing() is a method.
+            if (Settings.capturing()) {
                 Settings.captureKey(ev.key)
                 ev.accepted = true
                 return
@@ -208,6 +458,13 @@ ApplicationWindow {
                         ev.key === Qt.Key_Back ||
                         root.isKey(ev, "back")) {
                     root.stopPlayback()
+                    ev.accepted = true
+                } else if (ev.key === Qt.Key_S || ev.key === Qt.Key_Y) {
+                    // Y is the gamepad's search button and never rebinds
+                    // to back/pause; hard-wiring it to Settings gives the
+                    // Deck a no-keyboard path into the overlay (there is
+                    // no Tab navigation or pointer in Gaming Mode).
+                    root.gotoSettings()
                     ev.accepted = true
                 } else if (root.isKey(ev, "pause")) {
                     mpv.setProp("pause", !mpv.getProperty("pause"))
@@ -230,16 +487,76 @@ ApplicationWindow {
                                root.isKey(ev, "prevChannel")
                     root.zapChannel(up ? -1 : 1)
                     ev.accepted = true
-                } else if (ev.key === Qt.Key_S) {
-                    root.gotoSettings()
-                    ev.accepted = true
                 }
                 if (ev.accepted)
                     root.overlayBump()
                 return
             }
-            // browse mode
-            if (ev.key === Qt.Key_S) {
+            // browse mode — the router. keyRoot owns arrows/Return/F no
+            // matter what the click-focus lottery left behind.
+            if (root.isKey(ev, "play")) {
+                if (root.focusPane === "nav")
+                    root.navActivate()
+                else
+                    root.gridActivate()
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_Escape) {
+                root.focusPane = "grid" // back = leave the sidebar
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_Left) {
+                if (root.focusPane === "grid") {
+                    const g = gridLoader.item
+                    if (g && g.currentIndex % root.gridCols() === 0 &&
+                            Store.search === "") {
+                        root.focusPane = "nav" // wrap into the sidebar
+                    } else {
+                        root.gridMove("left")
+                    }
+                }
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_Right) {
+                if (root.focusPane === "nav") {
+                    root.navActivate()
+                } else {
+                    root.gridMove("right")
+                }
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_Up) {
+                if (root.focusPane === "nav")
+                    root.navMove("up")
+                else
+                    root.gridMove("up")
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_Down) {
+                if (root.focusPane === "nav")
+                    root.navMove("down")
+                else
+                    root.gridMove("down")
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_PageUp) {
+                if (root.focusPane === "nav")
+                    root.navMove("pageUp")
+                else
+                    root.gridMove("pageUp")
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_PageDown) {
+                if (root.focusPane === "nav")
+                    root.navMove("pageDown")
+                else
+                    root.gridMove("pageDown")
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_Home) {
+                root.gridMove("home")
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_End) {
+                root.gridMove("end")
+                ev.accepted = true
+            } else if (root.isKey(ev, "favorite")) {
+                root.gridFav()
+                ev.accepted = true
+            } else if (ev.key === Qt.Key_S || ev.key === Qt.Key_Y) {
+                // Y = the Deck's settings button (no keyboard in Gaming
+                // Mode)
                 root.gotoSettings()
                 ev.accepted = true
             } else if (ev.key === Qt.Key_Slash && !root.searchOpen) {
@@ -296,8 +613,11 @@ ApplicationWindow {
                     Layout.preferredHeight: 46
                     radius: tk.radius
                     color: tk.panel2
-                    border.color: searchField.activeFocus ? tk.accent : tk.line
-                    border.width: searchField.activeFocus ? 2 : 1
+                    border.color: searchField.activeFocus ? tk.accent
+                              : root.focusPane === "search" ? tk.accent
+                              : tk.line
+                    border.width: (searchField.activeFocus ||
+                                   root.focusPane === "search") ? 2 : 1
                     RowLayout {
                         anchors.fill: parent
                         anchors.margins: 8
@@ -403,11 +723,11 @@ ApplicationWindow {
                         background: Rectangle {
                             radius: 8
                             color: navDel.ListView.isCurrentItem
-                                       ? (navList.activeFocus
+                                       ? (root.focusPane === "nav"
                                           ? tk.accentDim : tk.panel2)
                                        : "transparent"
                             border.width: navDel.ListView.isCurrentItem &&
-                                          navList.activeFocus ? 2 : 0
+                                          root.focusPane === "nav" ? 2 : 0
                             border.color: tk.accent
                         }
                         contentItem: RowLayout {
@@ -563,12 +883,23 @@ ApplicationWindow {
                         highlightFollowsCurrentItem: true
                         currentIndex: 0
                         cacheBuffer: 400
+                        // Deck/low-end GPU: delegates scrolled off-screen
+                        // are recycled instead of destroyed/re-built, and
+                        // logos decode at tile size (not full resolution)
+                        // — kills the hitch when the grid pages in tiles.
+                        reuseItems: true
                         ScrollBar.vertical: ScrollBar {}
 
                         function rowsVisible() {
                             return Math.max(1, Math.floor(
                                 grid.width / grid.cellWidth))
                         }
+                        // LB/RB (PgUp/PgDn) must zap BEFORE the GridView's
+                        // built-in page-scroll eats them: the default
+                        // priority routes to the item's own navigation
+                        // first (the trace caught LB/RB landing on a tile
+                        // delegate as page moves, never reaching zap).
+                        Keys.priority: Keys.BeforeItem
                         Keys.onReturnPressed: (ev) => {
                             const row = Store.channels.get(currentIndex)
                             if (row && row.id)
@@ -576,7 +907,7 @@ ApplicationWindow {
                             ev.accepted = true
                         }
                         Keys.onPressed: (ev) => {
-                            if (Settings.capturing) {
+                            if (Settings.capturing()) {
                                 Settings.captureKey(ev.key)
                                 ev.accepted = true
                             } else if (root.isKey(ev, "favorite")) {
@@ -588,7 +919,10 @@ ApplicationWindow {
                                 root.searchOpen = true
                                 searchField.forceActiveFocus()
                                 ev.accepted = true
-                            } else if (ev.key === Qt.Key_S) {
+                            } else if (ev.key === Qt.Key_S ||
+                                       ev.key === Qt.Key_Y) {
+                                // Y = the Deck's settings button (no
+                                // keyboard in Gaming Mode)
                                 root.gotoSettings()
                                 ev.accepted = true
                             }
@@ -626,9 +960,11 @@ ApplicationWindow {
                                 radius: tk.radius
                                 color: gridDel.hovered ? tk.panel2 : tk.panel
                                 // couch affordance: current tile always
-                                // marked, brighter when the grid owns focus
+                                // marked — brightness follows the ROUTER's
+                                // focusPane, not activeFocus (the pad drives
+                                // the grid imperatively; focus stays put)
                                 border.color: GridView.isCurrentItem
-                                                  ? (grid.activeFocus
+                                                  ? (root.focusPane === "grid"
                                                          ? tk.accent
                                                          : tk.accentDim)
                                                   : tk.line
@@ -650,6 +986,12 @@ ApplicationWindow {
                                         source: model.logo
                                         fillMode: Image.PreserveAspectFit
                                         asynchronous: true
+                                        // decode at tile size, not the
+                                        // full logo resolution (some are
+                                        // 500px+; decoding full-size for
+                                        // a ~100px box hitches the grid)
+                                        sourceSize.height: 128
+                                        cache: true
                                         visible: model.logo.length > 0 &&
                                                  status !== Image.Error
                                     }
@@ -735,9 +1077,12 @@ ApplicationWindow {
                         }
                         // mpvqt emits ready() only from its GL renderer; in
                         // offscreen/CI runs there is none, so arm the core
-                        // and resume pending autoplay from here.
+                        // and resume pending autoplay from here. Also arms
+                        // the deferred catalog parse (first tile frame is
+                        // already queued; the ~150ms parse runs next turn).
                         Component.onCompleted: {
                             root.mpvArmed = true
+                            Store.loadAsync()
                             if (root.pendingChannel) {
                                 const row = root.pendingChannel
                                 root.pendingChannel = null
@@ -799,6 +1144,10 @@ ApplicationWindow {
                 setProperty("hwdec", "auto-safe")
                 setProperty("cache", "yes")
                 setProperty("cache-secs", 30)
+                // live HLS reconnect: without these a dropped stream sits
+                // silent forever (Deck users leave the app on a channel)
+                setProperty("stream-lavf-o", "reconnect=7,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx")
+                setProperty("demuxer-max-bytes", "150MiB")
                 setProperty("volume", 100)
                 if (root.pendingChannel) {
                     const row = root.pendingChannel
@@ -947,6 +1296,7 @@ ApplicationWindow {
     // Esc/S close). Keyboard only ENTERS capture mode from here.
     Loader {
         id: settingsLoader
+        objectName: "settingsLoader"
         anchors.fill: parent
         active: root.settingsOpen
         sourceComponent: settingsComp
@@ -959,11 +1309,12 @@ ApplicationWindow {
             color: "#E6000000"
             focus: true
             Keys.onPressed: (ev) => {
-                if (Settings.capturing) {
+                if (Settings.capturing()) {
                     Settings.captureKey(ev.key)
                     ev.accepted = true
-                } else if (ev.key === Qt.Key_Escape ||
-                           ev.key === Qt.Key_S) {
+                    return
+                }
+                if (ev.key === Qt.Key_Escape || ev.key === Qt.Key_S) {
                     root.closeSettings()
                     ev.accepted = true
                 }
@@ -1019,9 +1370,77 @@ ApplicationWindow {
                     }
 
                     Label {
-                        text: "Keys — click a row, then press the new key. Esc cancels."
+                        text: "Keys — click a row to rebind it. Bindings apply instantly and persist."
                         color: tk.dim
                         font.pixelSize: 13
+                    }
+
+                    // capture banner: LOUD state so "press a key" is
+                    // impossible to miss
+                    Rectangle {
+                        id: captureBanner
+                        // capturing() is a Q_INVOKABLE with no NOTIFY — a
+                        // plain binding would evaluate once and stick. A
+                        // 150ms tick re-evaluates both the banner state and
+                        // the action label while the overlay is open.
+                        property int tick: 0
+                        Timer {
+                            running: settingsOpen
+                            interval: 150
+                            repeat: true
+                            onTriggered: captureBanner.tick++
+                        }
+                        readonly property bool on:
+                            tick >= 0 && Settings.capturing()
+                        readonly property string actionLabel:
+                            tick >= 0 ? actionTitle(Settings.capturingAction())
+                                      : ""
+                        visible: height > 0
+                        Layout.fillWidth: true
+                        height: on ? 40 : 0
+                        Behavior on height { NumberAnimation { duration: 120 } }
+                        radius: 8
+                        color: "#1A3A4A"
+                        border.color: tk.accent
+                        border.width: 2
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
+                            spacing: 10
+                            Label {
+                                text: "⌨"
+                                color: tk.accent
+                                font.pixelSize: 18
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: "Press the new key for [" +
+                                      captureBanner.actionLabel +
+                                      "]  ·  Esc cancels"
+                                color: tk.text
+                                font.pixelSize: 14
+                                font.bold: true
+                            }
+                            ItemDelegate {
+                                width: 64
+                                height: 28
+                                focusPolicy: Qt.NoFocus
+                                onClicked: Settings.cancelCapture()
+                                background: Rectangle {
+                                    radius: 6
+                                    color: parent.hovered ? tk.panel2
+                                                          : "transparent"
+                                    border.color: tk.line
+                                }
+                                contentItem: Label {
+                                    anchors.centerIn: parent
+                                    text: "Cancel"
+                                    color: tk.dim
+                                    font.pixelSize: 12
+                                }
+                            }
+                        }
                     }
 
                     // key-binding rows
@@ -1042,7 +1461,7 @@ ApplicationWindow {
                             height: 44
                             radius: 8
                             readonly property bool active:
-                                Settings.capturing &&
+                                Settings.capturing() &&
                                 Settings.capturingAction === modelData
                             color: rowMa.containsMouse || keyRow.active
                                        ? tk.panel2 : tk.panel
@@ -1058,21 +1477,31 @@ ApplicationWindow {
                                     text: actionTitle(modelData)
                                     color: tk.text
                                     font.pixelSize: 15
+                                    font.bold: keyRow.active
                                     Layout.fillWidth: true
                                 }
                                 Label {
                                     id: keyLbl
-                                    text: Settings.keyLabel(modelData)
+                                    text: keyRow.active
+                                              ? "…"
+                                              : Settings.keyLabel(modelData)
                                     color: keyRow.active ? tk.accent
                                                          : "#9FE8FF"
-                                    font.pixelSize: 14
+                                    font.pixelSize: keyRow.active ? 22 : 14
                                     font.bold: true
                                 }
                                 Label {
                                     visible: keyRow.active
                                     text: "press a key…"
+                                    color: tk.accent
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                }
+                                Label {
+                                    visible: !keyRow.active
+                                    text: "click to rebind"
                                     color: tk.dim
-                                    font.pixelSize: 12
+                                    font.pixelSize: 11
                                 }
                             }
                             MouseArea {
@@ -1081,11 +1510,12 @@ ApplicationWindow {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    if (Settings.capturing)
+                                    if (Settings.capturing())
                                         Settings.cancelCapture()
                                     Settings.beginCapture(modelData)
-                                    // the next key press lands on keyRoot,
-                                    // whose handler routes it to captureKey
+                                    // capture lives on keyRoot: focus moves
+                                    // there, the row STAYS the visible
+                                    // "listening" row via keyRow.active
                                     keyRoot.forceActiveFocus()
                                 }
                             }
@@ -1170,10 +1600,8 @@ ApplicationWindow {
         id: navModel
         Component.onCompleted: build()
         function build() {
-            if (Store.channelCount === 0) {
-                Qt.callLater(build) // catalog not parsed yet
-                return
-            }
+            if (!Store.loaded)
+                return // deferred parse still running; onStoreLoadedChanged re-calls
             clear()
             append({ kind: "all", flag: "🌍", label: "All channels",
                      count: Store.channelCount, cc: "" })

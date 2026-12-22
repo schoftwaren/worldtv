@@ -50,6 +50,17 @@ public:
     // newer, source-dir fallback for test builds). Synchronous; ~100ms.
     void load();
 
+    // Desktop startup path: the QML shell calls loadAsync() once armed,
+    // which defers the parse to the next event-loop turn — the window is
+    // already on screen by then. Idempotent (guarded on m_loaded).
+    Q_INVOKABLE void loadAsync();
+    void finishLoad(); // runs the real parse; public for the deferral
+
+    // Share the app-wide QNAM (disk cache) so QML <Image> logo fetches and
+    // refresh() both ride the persistent cache instead of re-downloading
+    // every launch. No ownership transfer.
+    void setSharedNam(QNetworkAccessManager *nam);
+
     bool loaded() const { return m_loaded; }
     int channelCount() const { return int(m_chans.size()); }
     int countryCount() const { return m_countries.size(); }
@@ -75,6 +86,17 @@ public:
 
     // Light row for the player header / recents checks.
     Q_INVOKABLE QVariantMap channelById(const QString &id) const;
+
+    // Zap hop (PgUp/PgDn/wheel): id of the next distinct channel NAME in
+    // the FILTERED slice relative to slice row `row` (empty if none).
+    // Scans slice indexes only — no QVariantMap builds per row (the old
+    // per-row get(i) rebuilt ~1600 maps per keypress on All channels:
+    // the zap stutter).
+    Q_INVOKABLE QString nextZapId(int row, int step) const;
+    // Slice row of a channel id (m_filtered holds ascending global
+    // indexes; an int-compare scan is microseconds) — keeps the current
+    // row resolution off the JS side entirely.
+    Q_INVOKABLE int sliceRowOfChannel(const QString &id) const;
 
     // Re-fetch the iptv-org api dumps and rebuild the catalog in place.
     // Persists under AppDataLocation/catalog.json on success.
@@ -141,6 +163,7 @@ private:
     bool m_refreshing = false;
 
     QNetworkAccessManager *m_nam = nullptr;
+    QNetworkAccessManager *m_sharedNam = nullptr; // not owned
     qint64 m_built = 0; // epoch seconds stamped by the builder
     QTimer *m_searchTimer = nullptr; // debounce search re-filter (120ms)
     ChannelModel *m_model = nullptr; // exposed to QML as Store.channels

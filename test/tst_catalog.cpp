@@ -19,6 +19,7 @@ private slots:
     void searchFilter();
     void streamUrlFallbacks();
     void favoritesPersist();
+    void zapHops();
 
 private:
     static ChannelStore &store()
@@ -154,6 +155,70 @@ void CatalogTest::favoritesPersist()
         f.toggle(id); // restore
         QVERIFY(!f.contains(id));
     }
+}
+
+// PgUp/PgDn/wheel zap semantics over the lazy slice: nextZapId must skip
+// duplicate-name mirrors, wrap both directions, and agree with the row
+// the QML resolves through channelById(). Regression for the zap stutter
+// (the old QML loop called get(i) per row — ~1600 map builds per press).
+void CatalogTest::zapHops()
+{
+    auto &s = store();
+    ChannelModel *m = s.channels();
+    QVERIFY(m->count() > 100);
+
+    // nameAt mirrors the C++ casefold compare
+    auto nameAt = [&m](int row) {
+        return m->get(row).value("name"_L1).toString().toLower();
+    };
+
+    // forward from row 0: different name than row 0's
+    const QString id0 = m->get(0).value("id"_L1).toString();
+    const QString fwd = s.nextZapId(0, 1);
+    QVERIFY2(!fwd.isEmpty(), "forward zap from first row returned empty");
+    const QVariantMap fwdRow = s.channelById(fwd);
+    QVERIFY(!fwdRow.value("id"_L1).toString().isEmpty());
+    QVERIFY(fwdRow.value("name"_L1).toString().toLower() != nameAt(0));
+
+    // the zap id must be the FIRST distinct name ahead (mirror skip)
+    int expect = 1;
+    while (expect < m->count() && nameAt(expect) == nameAt(0))
+        ++expect;
+    if (expect < m->count())
+        QCOMPARE(s.channelById(fwd).value("id"_L1).toString(),
+                 m->get(expect).value("id"_L1).toString());
+
+    // backward wrap from row 0 == forward wrap from the last row target
+    const QString back = s.nextZapId(0, -1);
+    QVERIFY(!back.isEmpty());
+    const QString last = s.nextZapId(m->count() - 1, 1);
+    QVERIFY(!last.isEmpty());
+
+    // last row forward wraps to the first DISTINCT name from the top
+    int expectTop = 0;
+    const QString lastName =
+        m->get(m->count() - 1).value("name"_L1).toString().toLower();
+    while (expectTop < m->count() &&
+           nameAt(expectTop) == lastName)
+        ++expectTop;
+    if (expectTop < m->count())
+        QCOMPARE(s.channelById(last).value("id"_L1).toString(),
+                 m->get(expectTop).value("id"_L1).toString());
+
+    // stale/out-of-range row: PgDn starts at the first row, PgUp at last
+    QCOMPARE(s.nextZapId(-1, 1), m->get(0).value("id"_L1).toString());
+    QCOMPARE(s.nextZapId(m->count(), -1),
+             m->get(m->count() - 1).value("id"_L1).toString());
+    QCOMPARE(s.sliceRowOfChannel(id0), 0);
+    QCOMPARE(s.sliceRowOfChannel(QStringLiteral("does-not-exist")), -1);
+
+    // country slice: hops stay INSIDE the filtered slice
+    s.setFilterCountry(QStringLiteral("DE"));
+    QVERIFY(m->count() > 2);
+    const QString deZap = s.nextZapId(0, 1);
+    const QVariantMap deRow = s.channelById(deZap);
+    QCOMPARE(deRow.value("cc"_L1).toString(), QStringLiteral("DE"));
+    s.setFilterCountry(QString());
 }
 
 int main(int argc, char *argv[])

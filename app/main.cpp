@@ -10,14 +10,49 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QImage>
+#include <QNetworkAccessManager>
+#include <QNetworkDiskCache>
+#include <QNetworkRequest>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlProperty>
 #include <QQuickWindow>
+#include <QStandardPaths>
 #include <QTimer>
+#include <chrono>
 #include <cstdio>
 
 namespace {
+
+// One shared QNetworkAccessManager with a persistent DISK cache. Channel
+// logos are remote URLs; without this every launch re-downloaded ~30
+// tiles (the QML in-memory image cache dies with the process — the web
+// version only felt faster because the browser keeps a disk cache).
+// 64MB on desktop, 16MB on Android (app storage is tight there).
+QNetworkAccessManager *sharedNam()
+{
+    static QNetworkAccessManager nam;
+    static bool configured = false;
+    if (!configured) {
+        configured = true;
+        const qint64 cap =
+#ifdef Q_OS_ANDROID
+            16 * 1024 * 1024;
+#else
+            64 * 1024 * 1024;
+#endif
+        const QString dir =
+            QStandardPaths::writableLocation(
+                QStandardPaths::CacheLocation) +
+            QStringLiteral("/http");
+        nam.setRedirectPolicy(QNetworkRequest::NoLessSafeRedirectPolicy);
+        auto *disk = new QNetworkDiskCache(&nam);
+        disk->setCacheDirectory(dir);
+        disk->setMaximumCacheSize(cap);
+        nam.setCache(disk);
+    }
+    return &nam;
+}
 
 // Headless core smoke: load the embedded catalog, print verdicts, exit.
 // No QML, no window — the fast CI gate for the data layer.
@@ -78,6 +113,15 @@ int main(int argc, char *argv[])
     QGuiApplication::setApplicationName(QStringLiteral("worldtv"));
     QGuiApplication::setOrganizationName(QStringLiteral("worldtv"));
 
+    // T0 = first line of main — the perf markers below measure the
+    // window-mounted wall time against this (grep WTV_T on any run).
+    const auto t0 = std::chrono::steady_clock::now();
+    auto msSinceT0 = [&t0] {
+        return int(std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count());
+    };
+
     QCommandLineParser parser;
     parser.addHelpOption();
     QCommandLineOption smokeOpt(QStringLiteral("smoke"),
@@ -106,9 +150,14 @@ int main(int argc, char *argv[])
     qmlRegisterSingletonInstance("Wtv", 1, 0, "Settings",
                                  &AppSettings::instance());
 
-    // Parse the embedded/refreshed catalog before the engine loads (the QML
-    // side builds its nav model as soon as the store reports loaded).
-    ChannelStore::instance().load();
+    // Startup path: the window mounts FIRST (engine.load below is fast);
+    // the 2.6MB catalog parse runs once the QML shell arms the store
+    // (Main.qml calls Store.loadAsync() on grid mount / mpv ready). QML
+    // guards (navModel.build, Store.channels.count) already tolerate an
+    // empty store, so the UI paints immediately and tiles flow in.
+    // Also: share one QNAM with a persistent disk cache so channel logos
+    // survive restarts instead of re-downloading every launch.
+    ChannelStore::instance().setSharedNam(sharedNam());
 
     // Gamepad pump: SDL events -> Qt key events, 60 Hz.
 #ifndef WORLDTV_NO_SDL
@@ -138,14 +187,28 @@ int main(int argc, char *argv[])
     engine.load(QUrl::fromLocalFile(QStringLiteral(APP_SOURCE_DIR) +
                                     QStringLiteral("/Main.qml")));
 #endif
-    std::fprintf(stderr, "[m2] load done, rootObjects=%d\n",
-                 int(engine.rootObjects().size()));
+    std::fprintf(stderr, "[m2] load done, rootObjects=%d t=%dms\n",
+                 int(engine.rootObjects().size()), msSinceT0());
     if (engine.rootObjects().isEmpty())
         return 1;
-    // Falsifiable smoke marker (grep target for CI / local verification):
-    // printed ONLY after Main.qml actually mounted.
-    std::fprintf(stderr, "WTV_UI_OK channels=%d\n",
-                 ChannelStore::instance().channelCount());
+    // Pad dispatch target: the QML root owns padInput(); gamepad.cpp
+    // calls it directly, bypassing the focus chain entirely.
+    Gamepad::instance().setQmlRoot(engine.rootObjects().first());
+    // Falsifiable smoke marker (grep target for CI / local verification).
+    // The catalog parse is DEFERRED now, so the marker fires when the
+    // store reports loaded — same grep ("WTV_UI_OK channels=[1-9]"),
+    // later timestamp. A catalog that never loads = marker never prints
+    // = smoke fails loudly.
+    static bool wtvMarkerDone = false;
+    QObject::connect(&ChannelStore::instance(), &ChannelStore::loadedChanged,
+                     &app, [] {
+                         if (wtvMarkerDone)
+                             return;
+                         wtvMarkerDone = true;
+                         std::fprintf(stderr, "WTV_UI_OK channels=%d\n",
+                                      ChannelStore::instance()
+                                          .channelCount());
+                     });
 
     auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     const QString winSize = qEnvironmentVariable("WORLDTV_WINDOW_SIZE");

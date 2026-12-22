@@ -15,8 +15,13 @@ KIT = "/tmp/wtv-kit"  # fresh capture dir (see itch/README.md)
 OUT = os.path.join(ROOT, "itch")
 LOGO = os.path.join(ROOT, "res", "worldtv_512.png")
 
-BROWSE = os.path.join(KIT, "wtv_browse.png")
-PLAY = os.path.join(KIT, "wtv_play.png")
+# 1.1.0 kit sources: the env-driven --screenshot harness names files
+# <prefix>_<state>.png; the WINDOW_SIZE=1920x1080 runs produce the good
+# set. live6 = 1080p (browse/back/playing frame at SHOT_DELAY=150000),
+# wtv = the xvfb 1080p browse.
+BROWSE = os.path.join(KIT, "live6_browse.png")
+PLAY = os.path.join(KIT, "live6_play.png")
+BACK = os.path.join(KIT, "live6_back.png")
 
 ACCENT = (79, 195, 247)   # tk.accent
 BG = (16, 20, 24)         # tk.bg
@@ -150,13 +155,12 @@ def make_icon():
 
 def stage_shots():
     os.makedirs(SHOT, exist_ok=True)
-    names = [("wtv_browse.png", "01_browse_grid.png"),
-             ("wtv_play.png", "02_live_player_redbull.png"),
-             ("wtv_back.png", "03_back_to_grid.png")]
+    names = [(BROWSE, "01_browse_grid.png"),
+             (PLAY, "02_live_player_redbull.png"),
+             (BACK, "03_back_to_grid.png")]
     for src, dst in names:
-        p = os.path.join(KIT, src)
-        if os.path.exists(p):
-            Image.open(p).convert("RGB").save(os.path.join(SHOT, dst))
+        if os.path.exists(src):
+            Image.open(src).convert("RGB").save(os.path.join(SHOT, dst))
             print("shots/" + dst)
 
 

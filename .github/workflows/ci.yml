@@ -225,7 +225,12 @@ jobs:
 
       - name: Configure
         env:
-          PKG_CONFIG_PATH: /opt/homebrew/lib/pkgconfig
+          # libarchive is KEG-ONLY in brew (its .pc never lands in the
+          # linked prefix), and mpv.pc Requires: it. Round 2 of the
+          # v1.1.0 CI fight: pkg-config resolved "mpv" fine but came
+          # back with empty include dirs because the Requires chain
+          # broke. libarchive's own pc dir goes on the path explicitly.
+          PKG_CONFIG_PATH: /opt/homebrew/lib/pkgconfig:/opt/homebrew/Cellar/libarchive/3.8.11/lib/pkgconfig
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DWORLDTV_EMBED_QML=ON \

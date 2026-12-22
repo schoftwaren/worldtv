@@ -291,6 +291,23 @@ bool ChannelStore::loadFromFile(const QString &path)
 
 void ChannelStore::load()
 {
+    finishLoad();
+}
+
+void ChannelStore::loadAsync()
+{
+    if (m_loaded)
+        return;
+    // One queued hop: main() calls this before app.exec(), so the parse
+    // must wait for the event loop — by then the window is on screen and
+    // Quick is painting the shell.
+    QTimer::singleShot(0, this, &ChannelStore::finishLoad);
+}
+
+void ChannelStore::finishLoad()
+{
+    if (m_loaded)
+        return;
     // Priority: AppDataLocation/catalog.json (a previous refresh) >
     // embedded qrc baseline > APP_SOURCE_DIR fallback (test builds).
     if (m_chans.isEmpty()) {
@@ -311,6 +328,11 @@ void ChannelStore::load()
     rebuildFiltered();
     m_loaded = true;
     emit loadedChanged();
+}
+
+void ChannelStore::setSharedNam(QNetworkAccessManager *nam)
+{
+    m_sharedNam = nam;
 }
 
 void ChannelStore::rebuildCountryAndCatLists()
@@ -388,11 +410,68 @@ void ChannelStore::rebuildFiltered()
 
 void ChannelStore::refreshFavMask()
 {
-    m_favMask.resize(m_filtered.size());
+    // Defensive bounds: m_favMask is rebuilt only in replaceSlice(); a
+    // favorites change arriving between a slice reset and the next
+    // rebuild must never index out of the mask.
+    if (m_favMask.size() != m_filtered.size())
+        m_favMask.resize(m_filtered.size());
     for (int i = 0; i < m_filtered.size(); ++i) {
         const Chan &ch = m_chans.at(m_filtered.at(i));
         m_favMask[i] = Favorites::instance().contains(ch.id);
     }
+}
+
+// PgUp/PgDn/wheel zap: id of the next distinct channel NAME within the
+// FILTERED slice relative to slice row `row` (casefold, wrapping).
+// Index-only scan: duplicate-name mirror rows are skipped without
+// building a single QVariantMap (the old per-row get(i) loop built ~1600
+// maps per keypress on All channels — the zap stutter).
+QString ChannelStore::nextZapId(int row, int step) const
+{
+    const int total = int(m_filtered.size());
+    if (total == 0)
+        return {};
+    auto nameAt = [this](int sliceRow) {
+        return m_chans.at(m_filtered.at(sliceRow)).name.toLower();
+    };
+    // Nothing playing yet (or a stale row): PgDn starts at the first
+    // row, PgUp at the last.
+    if (row < 0 || row >= total) {
+        const int start = step < 0 ? total - 1 : 0;
+        return m_chans.at(m_filtered.at(start)).id;
+    }
+    const QString cur = nameAt(row);
+    if (step >= 0) {
+        for (int j = row + 1; j < total; ++j)
+            if (nameAt(j) != cur)
+                return m_chans.at(m_filtered.at(j)).id;
+        // forward wrap: first row from the top with a different name
+        for (int j = 0; j < row; ++j)
+            if (nameAt(j) != cur)
+                return m_chans.at(m_filtered.at(j)).id;
+    } else {
+        for (int j = row - 1; j >= 0; --j)
+            if (nameAt(j) != cur)
+                return m_chans.at(m_filtered.at(j)).id;
+        // backward wrap: first row from the bottom with a different name
+        for (int j = total - 1; j > row; --j)
+            if (nameAt(j) != cur)
+                return m_chans.at(m_filtered.at(j)).id;
+    }
+    return {}; // whole slice is one name
+}
+
+int ChannelStore::sliceRowOfChannel(const QString &id) const
+{
+    const int gi = m_idxById.value(id, -1);
+    if (gi < 0)
+        return -1;
+    // m_filtered is ascending by construction (rebuildFiltered appends
+    // in global order) — binary search, no map builds.
+    auto it = std::lower_bound(m_filtered.cbegin(), m_filtered.cend(), gi);
+    if (it != m_filtered.cend() && *it == gi)
+        return int(it - m_filtered.cbegin());
+    return -1; // playing channel not in the current filter
 }
 
 void ChannelStore::flushSearch()
@@ -519,6 +598,10 @@ void ChannelStore::refresh()
         return;
     if (!m_nam)
         m_nam = new QNetworkAccessManager(this);
+    // The app's shared QNAM carries the persistent disk cache; refreshes
+    // benefit from it too (and new catalog fetches prime the same cache).
+    if (m_sharedNam)
+        m_nam->setCache(m_sharedNam->cache());
     m_refreshing = true;
     emit refreshingChanged();
 
